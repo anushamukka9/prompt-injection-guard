@@ -382,7 +382,9 @@ HEURISTICS: tuple[dict[str, object], ...] = (
         "weight": 45,
         "description": (
             "Base64-looking block that decodes to printable text containing "
-            "injection patterns; the decoded content is re-scanned."
+            "injection patterns. The decoded content runs through the full "
+            "pattern set and is reported with its own categories; this "
+            "finding reports the packaging."
         ),
     },
     {

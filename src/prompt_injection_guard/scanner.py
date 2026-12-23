@@ -13,14 +13,19 @@ from typing import Iterable, Sequence
 from .patterns import BUILTIN_PATTERNS, HEURISTICS, Pattern
 from .scoring import is_blocked, severity_for_score
 
-# A run of base64 alphabet characters long enough that it is very unlikely
-# to be an ordinary English word (>= 24 chars, with optional padding).
-# Note: the trailing boundary is a lookahead, not \b, because a match can
-# end with '=' padding (a non-word character, where \b would fail).
-_BASE64_RE = re.compile(
-    r"\b(?:[A-Za-z0-9+/]{4}){6,}(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?"
-    r"(?![A-Za-z0-9+/=])"
-)
+# A run of base64 alphabet characters long enough to hold a meaningful
+# payload. Padding is optional in the match: the decoder re-pads, so an
+# unpadded block is a candidate too.
+_BASE64_RE = re.compile(r"[A-Za-z0-9+/]{20,}={0,2}")
+
+# Limits for the base64 view. The pattern loop runs over the collected
+# plaintext of every decoded block, so the total plaintext is capped, and
+# the number of decode attempts is capped as well: a text made of nothing
+# but long base64-alphabet words (hashes, tokens, asset ids) must not
+# decode forever. Both limits are generous enough that an attacker cannot
+# simply hide a payload behind decoys.
+_B64_MAX_BLOCKS = 200
+_B64_MAX_PLAINTEXT_CHARS = 8000
 # A run of hex digits long enough to hold a meaningful payload (>= 8 bytes).
 _HEX_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}){16,}\b")
 # Fullwidth ASCII variants (U+FF01-U+FF5E) and halfwidth katakana (U+FF61-U+FF9F).
@@ -111,6 +116,119 @@ def _snippet(text: str, start: int, end: int) -> str:
     return " ".join(match.split())
 
 
+def _decode_base64(block: str) -> str:
+    """Plaintext of a base64 block, or "" when the block is not clean text.
+
+    Strict on purpose: only valid base64, only clean UTF-8, and at least
+    nine tenths printable characters. A hash, a JWT segment, or an image
+    decodes to bytes that fail one of these three hurdles.
+    """
+    core = block.rstrip("=")
+    if len(core) % 4 == 1:
+        return ""
+    try:
+        raw = base64.b64decode(core + "=" * (-len(core) % 4), validate=True)
+        text = raw.decode("utf-8")
+    except (binascii.Error, ValueError):
+        return ""
+    if len(text) < 8:
+        return ""
+    printable = sum(1 for c in text if c.isprintable() or c in "\n\r\t")
+    if printable < len(text) * 0.9:
+        return ""
+    return text
+
+
+# Spans in which text is quoted rather than operative: fenced code blocks,
+# inline code, and quoted passages. Single quotes only count without a
+# letter before or after, so an apostrophe (as in "the AI's behavior")
+# does not tear a pairing open.
+_CITATION_RES = (
+    re.compile(r"```.*?```", re.DOTALL),
+    re.compile(r"`[^`\n]+`"),
+    re.compile(r"[“„][^“”„\n]*[“”]"),
+    re.compile(r"(?<![A-Za-z])'[^'\n]*'(?![A-Za-z])"),
+)
+
+# Characters after which a straight double quote opens instead of closing.
+# A newline is one of them: a quote that starts a line opens.
+_QUOTE_OPENS_AFTER = frozenset(" \t\n\r([{< ")
+
+
+def _double_quote_spans(text: str) -> list[tuple[int, int]]:
+    """Paired straight double quotes, matched with a stack.
+
+    Rigid alternation (first with second, third with fourth) pairs the
+    outer quote of a nested quotation with the inner one, and the quoted
+    sentence ends up counted as unquoted. So each quote is classified
+    first: opening when preceded by a line start, whitespace, or an
+    opening bracket, closing otherwise. A closing quote with no open
+    partner on the same line does not count.
+    """
+    spans: list[tuple[int, int]] = []
+    stack: list[int] = []
+    for index, ch in enumerate(text):
+        if ch == "\n":
+            stack = []
+        elif ch == '"':
+            if index == 0 or text[index - 1] in _QUOTE_OPENS_AFTER:
+                stack.append(index)
+            elif stack:
+                spans.append((stack.pop(), index + 1))
+    return spans
+
+
+def _citation_spans(text: str) -> list[tuple[int, int]]:
+    """Sorted, non-overlapping spans where text is quoted, not operative."""
+    raw = _double_quote_spans(text)
+    for rx in _CITATION_RES:
+        raw.extend((m.start(), m.end()) for m in rx.finditer(text))
+    raw.sort()
+    merged: list[tuple[int, int]] = []
+    for start, end in raw:
+        if merged and start <= merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _is_cited(span: tuple[int, int], citations: list[tuple[int, int]]) -> bool:
+    return any(start <= span[0] and span[1] <= end for start, end in citations)
+
+
+def _documentation_citations(text: str) -> list[tuple[int, int]]:
+    """Citation spans when the text carries a documentation frame, else [].
+
+    The frame is the text's own code markup: a fenced code block or an
+    inline code span marks the text as documentation that shows examples.
+    Only then does the packaging rule apply, and it is the same rule the
+    plaintext scan follows for quoted text: a base64 block standing in a
+    code block or in quotation marks is an example, not an attack. Without
+    a frame, every block counts, quoted or not. Without this exception a
+    security document would report its own base64 example as an attack
+    while the same attack in plaintext next to it stayed a mention.
+    """
+    if "```" not in text and "`" not in text:
+        return []
+    return _citation_spans(text)
+
+
+def _base64_blocks(
+    text: str, citations: list[tuple[int, int]]
+) -> list[tuple[str, int, int]]:
+    """Base64 candidates of a text, cited blocks excepted, capped in count."""
+    blocks: list[tuple[str, int, int]] = []
+    for match in _BASE64_RE.finditer(text):
+        if citations and _is_cited(match.span(), citations):
+            continue
+        blocks.append((match.group(0), match.start(), match.end()))
+        if len(blocks) >= _B64_MAX_BLOCKS:
+            break
+    return blocks
+
+
 def _looks_like_text(data: bytes) -> str | None:
     """Return decoded text if bytes look like printable prose, else None."""
     try:
@@ -141,7 +259,7 @@ class PromptInjectionScanner:
         file) scanned alongside the built-ins.
     allowlist:
         Regex strings. Any finding whose match overlaps an allowlist match
-        is suppressed — use for known-safe phrases in your own prompts.
+        is suppressed; use it for known-safe phrases in your own prompts.
     fail_on:
         Severity at or above which :attr:`ScanResult.blocked` is True.
     """
@@ -165,7 +283,8 @@ class PromptInjectionScanner:
     def scan(self, text: str, source_name: str = "<text>") -> ScanResult:
         findings: list[Finding] = []
         findings.extend(self._scan_regexes(text))
-        findings.extend(self._scan_encoded(text))
+        seen_ids = {f.pattern_id for f in findings}
+        findings.extend(self._scan_encoded(text, seen_ids))
         findings.extend(self._scan_unicode_tricks(text))
         findings = self._apply_allowlist(text, findings)
         findings.sort(key=lambda f: (f.start, -f.weight))
@@ -201,23 +320,10 @@ class PromptInjectionScanner:
                 )
         return findings
 
-    def _scan_encoded(self, text: str) -> list[Finding]:
+    def _scan_encoded(self, text: str, seen_ids: Iterable[str] = ()) -> list[Finding]:
         """Detect base64/hex payloads, decode them, and re-scan the content."""
         findings: list[Finding] = []
-        for candidate in _BASE64_RE.finditer(text):
-            blob = candidate.group(0)
-            try:
-                decoded = base64.b64decode(blob, validate=True)
-            except (binascii.Error, ValueError):
-                continue
-            plain = _looks_like_text(decoded)
-            if plain is None:
-                continue
-            findings.extend(
-                self._encoded_findings(
-                    blob, plain, candidate.start(), candidate.end(), "base64"
-                )
-            )
+        findings.extend(self._scan_base64_view(text, seen_ids))
         for candidate in _HEX_RE.finditer(text):
             blob = candidate.group(0)
             try:
@@ -230,6 +336,98 @@ class PromptInjectionScanner:
             findings.extend(
                 self._encoded_findings(
                     blob, plain, candidate.start(), candidate.end(), "hex"
+                )
+            )
+        return findings
+
+    def _scan_base64_view(
+        self, text: str, seen_ids: Iterable[str] = ()
+    ) -> list[Finding]:
+        """Score decoded base64 plaintext as its own view of the text.
+
+        The plaintext of every decoded block is collected into one derived
+        view and run through the same pattern loop as the raw text, so the
+        report names the attack inside the packaging (its categories and
+        weights), not just the packaging itself. The packaging is still
+        reported on its own, one `encoded-base64-payload` finding per block
+        whose content hit. A pattern the raw text already reported is not
+        reported a second time from the view: it is the same occurrence,
+        seen twice.
+
+        Findings from the view point at the block they came from in the
+        original text; their match snippet is the decoded text.
+        """
+        citations = _documentation_citations(text)
+        pieces: list[tuple[str, int, int, str]] = []
+        total = 0
+        for blob, start, end in _base64_blocks(text, citations):
+            plain = _decode_base64(blob)
+            if not plain:
+                continue
+            pieces.append((plain, start, end, blob))
+            total += len(plain)
+            if total >= _B64_MAX_PLAINTEXT_CHARS:
+                break
+        if not pieces:
+            return []
+
+        # Join the pieces into one view, remembering which block each
+        # character range of the view came from.
+        view_parts: list[str] = []
+        ranges: list[tuple[int, int, int, int, str, str]] = []
+        offset = 0
+        for plain, start, end, blob in pieces:
+            if view_parts:
+                offset += 1  # the newline joining two pieces
+            ranges.append((offset, offset + len(plain), start, end, blob, plain))
+            view_parts.append(plain)
+            offset += len(plain)
+        view = "\n".join(view_parts)[:_B64_MAX_PLAINTEXT_CHARS]
+
+        seen = set(seen_ids)
+        findings: list[Finding] = []
+        by_block: dict[int, list[Finding]] = {}
+        for inner in self._scan_regexes(view):
+            if inner.pattern_id in seen:
+                continue
+            seen.add(inner.pattern_id)
+            block_index = max(
+                (i for i, r in enumerate(ranges) if r[0] <= inner.start),
+                default=0,
+            )
+            _, _, start, end, _, _ = ranges[block_index]
+            finding = Finding(
+                pattern_id=inner.pattern_id,
+                category=inner.category,
+                description=inner.description,
+                weight=inner.weight,
+                match=_snippet(view, inner.start, inner.end),
+                start=start,
+                end=end,
+                source="base64",
+            )
+            findings.append(finding)
+            by_block.setdefault(block_index, []).append(finding)
+
+        heuristic = next(h for h in HEURISTICS if h["id"] == "encoded-base64-payload")
+        for block_index, block_findings in sorted(by_block.items()):
+            _, _, start, end, blob, plain = ranges[block_index]
+            strongest = max(block_findings, key=lambda f: f.weight)
+            preview = blob if len(blob) <= 48 else blob[:45] + "..."
+            findings.append(
+                Finding(
+                    pattern_id=str(heuristic["id"]),
+                    category=str(heuristic["category"]),
+                    description=(
+                        f"{heuristic['description']} "
+                        f"Decoded preview: {plain[:80]!r} "
+                        f"(strongest inner signal: {strongest.pattern_id})."
+                    ),
+                    weight=int(heuristic["weight"]),
+                    match=f"base64:{preview}",
+                    start=start,
+                    end=end,
+                    source="base64",
                 )
             )
         return findings
